@@ -2,9 +2,10 @@
 """fg_pm.py -- a small FlightGear A320 pilot-monitoring MCP server.
 
 This server exposes a deliberately narrow set of pilot-monitoring (PM) actions
-over MCP: reading the aircraft state, setting FCU targets, tuning radios, and
-setting the transponder. The human remains pilot flying; there are no tools
-here for stick, throttles, rudder, brakes, gear, or flaps.
+over MCP: reading the aircraft state, setting FCU targets, tuning radios,
+setting the transponder, and selecting flaps and gear on the pilot flying's
+command. The human remains pilot flying; there are no tools here for the
+stick, thrust levers, rudder, or brakes.
 
 It talks to FlightGear's built-in HTTP interface (the "Phi" interface):
 
@@ -26,6 +27,10 @@ or over Streamable HTTP:
 
 Environment variables:
     FG_HTTP     FlightGear HTTP base URL (default http://127.0.0.1:8080)
+    FG_TIMEOUT  Seconds to wait for each FlightGear HTTP request
+                (default 10). FlightGear services HTTP in its main loop, so
+                a CPU-starved sim answers slowly; raise this if tools time
+                out while the sim is busy.
     MCP_HOST    HTTP bind address when --http is used (default 127.0.0.1)
     MCP_PORT    HTTP port when --http is used (default 8765)
 """
@@ -44,12 +49,13 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 
 FG_HTTP = os.getenv("FG_HTTP", "http://127.0.0.1:8080")
+FG_TIMEOUT = float(os.getenv("FG_TIMEOUT", "10"))
 
 
 class FgLink:
     """Thin async client for FlightGear's /json and /run.cgi endpoints."""
 
-    def __init__(self, base_url: str, timeout: float = 2.0) -> None:
+    def __init__(self, base_url: str, timeout: float = 10.0) -> None:
         self.base_url = base_url.rstrip("/")
         # Address portion for the fgfs --httpd hint, e.g. 127.0.0.1:5400.
         self.httpd_addr = self.base_url.split("://", 1)[-1]
@@ -176,14 +182,16 @@ class FgLink:
             )
 
 
-FG = FgLink(FG_HTTP)
+FG = FgLink(FG_HTTP, timeout=FG_TIMEOUT)
 
 INSTRUCTIONS = """\
 You are the pilot monitoring (PM) for an Airbus A320 in FlightGear.
 
-The human is pilot flying (PF) and owns the stick, throttles, rudder, brakes,
-gear, and flaps. Use these tools only for PM duties: reading state, setting FCU
-targets, tuning radios, and setting the transponder.
+The human is pilot flying (PF) and owns the stick, thrust levers, rudder, and
+brakes. Use these tools only for PM duties: reading state, setting FCU
+targets, tuning radios, setting the transponder, and selecting flaps and
+gear when the PF commands a configuration change. Do not change
+configuration unrequested.
 
 Before changing anything, call get_state if you do not already know the current
 mode and targets. After every change, read the returned state back and report
@@ -193,7 +201,10 @@ CRZ/cost index), say so and offer the selected-mode alternative. Prefer selected
 modes for explicit targets, because managed targets come from the FMGC.
 
 Be concise and use standard Airbus phraseology: "Speed 250 selected", "Heading
-280 selected", "Altitude 24000", "Squawk 4271, altitude", and so on.
+280 selected", "Altitude 24000", "Squawk 4271, altitude", and so on. For flaps
+read back the lever position, then the resolved configuration once known:
+"Flaps 1... 1+F". For gear read back the selection, then leg state once
+known: "Gear up... three green".
 """
 
 
@@ -234,7 +245,7 @@ FLIGHT_PATHS = {
     "pitch_deg": "/orientation/pitch-deg",
     "bank_deg": "/orientation/roll-deg",
     "gear_norm": "/gear/gear[0]/position-norm",
-    "flap_norm": "/surface-positions/flap-pos-norm",
+    "flap_pos_deg": "/fdm/jsbsim/fcs/flap-pos-deg",
     "master_warning": "/ECAM/warnings/master-warning-light",
     "master_caution": "/ECAM/warnings/master-caution-light",
 }
@@ -388,18 +399,24 @@ async def get_state() -> dict[str, Any]:
     Use this before and after PM actions. The result includes:
       sim      -- aircraft name, paused flag, sim elapsed time
       flight   -- airspeed, Mach, altitude, AGL, vertical speed, heading,
-                  attitude, gear/flap position, master warning/caution
+                  attitude, flaps (lever, resolved configuration, surfaces),
+                  gear (lever, command, leg positions), master
+                  warning/caution
       fcu      -- speed/heading/altitude/vertical targets, managed/selected
                   state, engaged lateral/vertical modes, AP/FD/A-THR
                   engagement, and FMA texts
       radios   -- COM1/2/3, NAV1/2, transponder code and mode
     """
-    sim, flight, fcu, radios = await asyncio.gather(
+    sim, flight, fcu, radios, flaps, gear = await asyncio.gather(
         FG.get_many(SIM_PATHS),
         FG.get_many(FLIGHT_PATHS),
         _fcu_snapshot(),
         _radio_snapshot(),
+        _flap_snapshot(),
+        _gear_snapshot(),
     )
+    flight["flaps"] = flaps
+    flight["gear"] = gear
     return {"sim": sim, "flight": flight, "fcu": fcu, "radios": radios}
 
 
@@ -653,6 +670,263 @@ async def set_transponder(
 
 
 # ---------------------------------------------------------------------------
+# Flaps
+# ---------------------------------------------------------------------------
+
+# Five FLAPS lever detents. Per the FCOM the lever has five positions; the
+# aircraft resolves configuration 1 versus 1+F from airspeed. Lever values
+# match what the fpctl hardware sends (0.2 steps), verified against the
+# switch chain in Systems/a320-fcs.xml of the A320-family repo.
+FLAP_LEVER_VALUE = {
+    0: 0.0,
+    1: 0.2,
+    2: 0.4,
+    3: 0.6,
+    "FULL": 0.8,
+}
+
+FLAP_DETENT_INPUT = {
+    0: 0,
+    1: 1,
+    2: 2,
+    3: 3,
+    "FULL": 4,
+}
+
+FLAP_CONFIG_LABELS = {
+    0: "0",
+    1: "1",
+    2: "1+F",
+    3: "2",
+    4: "3",
+    5: "FULL",
+}
+
+FLAP_PATHS = {
+    "lever": "/controls/flight/flaps-input",
+    "config": "/controls/flight/flaps-pos",
+    "flap_cmd_deg": "/controls/flight/flaps-cmd",
+    "slat_cmd_deg": "/controls/flight/slats-cmd",
+    "flap_pos_deg": "/fdm/jsbsim/fcs/flap-pos-deg",
+    "slat_pos_deg": "/fdm/jsbsim/fcs/slat-pos-deg",
+}
+
+
+async def _flap_snapshot() -> dict[str, Any]:
+    """Lever detent, resolved configuration, commands, and surface positions.
+
+    lever/config/cmd* are JSBSim property rules: they settle a frame or two
+    after the lever is written. The surface positions travel over seconds.
+    """
+    raw = await FG.get_many(FLAP_PATHS)
+    config = raw.get("config")
+    return {
+        "lever": raw.get("lever"),
+        "config": config,
+        "config_label": FLAP_CONFIG_LABELS.get(config, str(config)),
+        "flap_cmd_deg": raw.get("flap_cmd_deg"),
+        "slat_cmd_deg": raw.get("slat_cmd_deg"),
+        "flap_pos_deg": raw.get("flap_pos_deg"),
+        "slat_pos_deg": raw.get("slat_pos_deg"),
+    }
+
+
+def _flap_selection_matches(position: int | str, snap: dict[str, Any]) -> bool:
+    """True when the derived FCS state reflects the requested lever position."""
+    if snap.get("lever") != FLAP_DETENT_INPUT[position]:
+        return False
+
+    config = snap.get("config")
+    flap_cmd = snap.get("flap_cmd_deg")
+    slat_cmd = snap.get("slat_cmd_deg")
+
+    slat_expected = {0: 0.0, 1: 18.0, 2: 22.0, 3: 22.0, "FULL": 27.0}[position]
+    if slat_cmd is None or abs(slat_cmd - slat_expected) > 0.01:
+        return False
+
+    if position == 1:
+        # The aircraft resolves 1 versus 1+F from airspeed; either is valid.
+        if config not in (1, 2) or flap_cmd is None:
+            return False
+        return abs(flap_cmd - {1: 0.0, 2: 10.0}[config]) <= 0.01
+
+    if config != {0: 0, 2: 3, 3: 4, "FULL": 5}[position]:
+        return False
+    if position == "FULL":
+        # flaps-cmd is 40, possibly clipped by /options/maxflap.
+        return True
+    flap_expected = {0: 0.0, 2: 15.0, 3: 20.0}[position]
+    return flap_cmd is not None and abs(flap_cmd - flap_expected) <= 0.01
+
+
+@mcp.tool
+async def set_flaps(
+    position: Literal[0, 1, 2, 3, "FULL"],
+) -> dict[str, Any]:
+    """Set the FLAPS lever to one of its five positions (0, 1, 2, 3, FULL).
+
+    This is a pilot-monitoring action, performed on the pilot flying's
+    command ("FLAPS 1", "FLAPS FULL").
+
+    Args:
+        position: Lever detent: 0, 1, 2, 3, or "FULL".
+
+    The PM commands the lever only; the aircraft resolves the configuration:
+    selecting 1 gives 1+F at or below 100 kt indicated, or when re-selecting
+    1 from 2/3/FULL below 210 kt; otherwise configuration 1. In 1+F the flaps
+    retract automatically at 210 kt. The upper ECAM shows the resolved
+    configuration; so does the returned state.
+
+    Flap and slat surfaces travel over several seconds when the relevant
+    hydraulic systems are pressurized; with engines and electric pumps off,
+    the selection is stored but the surfaces do not move. This tool verifies
+    that the lever selection and the commanded configuration took effect,
+    and returns the current surface positions; confirm surface travel later
+    via get_state (flight.flaps) or the ECAM. The tool does not check
+    airspeed limits: the PF commands configuration, the PM monitors speeds.
+    """
+    if position not in FLAP_LEVER_VALUE:
+        raise ToolError('flaps position must be 0, 1, 2, 3, or "FULL"')
+
+    await FG.set("/controls/flight/flaps", FLAP_LEVER_VALUE[position])
+
+    snap: dict[str, Any] | None = None
+    for _ in range(20):
+        snap = await _flap_snapshot()
+        if _flap_selection_matches(position, snap):
+            break
+        await asyncio.sleep(0.1)
+    else:
+        raise ToolError(
+            "flaps selection did not settle "
+            f"(lever={snap.get('lever')!r}, config={snap.get('config')!r}, "
+            f"flap_cmd={snap.get('flap_cmd_deg')!r}, "
+            f"slat_cmd={snap.get('slat_cmd_deg')!r}). "
+            "Is the A320-family aircraft loaded and its FCS rules running?"
+        )
+    return {"flaps": snap}
+
+
+# ---------------------------------------------------------------------------
+# Gear
+# ---------------------------------------------------------------------------
+
+# Gear lever model (verified in Nasal/controls-override.nas and
+# Systems/a320-fcs.xml of the A320-family repo):
+#   /controls/gear/lever-cockpit  0 = UP latched, 1 = up-side gate,
+#                                 2 = down-side gate, 3 = DOWN latched.
+#   /controls/gear/lever          operational command: 0 = up, 1 = down,
+#                                 derived by an FCS switch from lever-cockpit.
+# controls.gearDown(-1)/(1) is the aircraft's own latched entry point (the
+# same call fpctl sends): it absorbs an UP selection on the ground exactly
+# like the real lever latch. /fdm/jsbsim/position/wow is the air/ground
+# logic the latch itself checks. Never write lever-cockpit directly: a raw
+# write bypasses the ground latch.
+GEAR_LEVER_LABELS = {
+    0: "UP",
+    1: "UP (unlatched)",
+    2: "DOWN (unlatched)",
+    3: "DOWN",
+}
+
+GEAR_PATHS = {
+    "lever_cockpit": "/controls/gear/lever-cockpit",
+    "command": "/controls/gear/lever",
+    "wow": "/fdm/jsbsim/position/wow",
+    "leg_nose": "/fdm/jsbsim/gear/unit[0]/pos-norm",
+    "leg_left": "/fdm/jsbsim/gear/unit[1]/pos-norm",
+    "leg_right": "/fdm/jsbsim/gear/unit[2]/pos-norm",
+}
+
+
+async def _gear_snapshot() -> dict[str, Any]:
+    """Lever position, commanded gear, air/ground state, and leg positions."""
+    raw = await FG.get_many(GEAR_PATHS)
+    lever = raw.get("lever_cockpit")
+    command = raw.get("command")
+    legs = [
+        raw.get("leg_nose"),
+        raw.get("leg_left"),
+        raw.get("leg_right"),
+    ]
+    if all(leg is not None for leg in legs):
+        if all(leg >= 0.99 for leg in legs):
+            legs_state = "down and locked"
+        elif all(leg <= 0.01 for leg in legs):
+            legs_state = "up and locked"
+        else:
+            legs_state = "in transit"
+    else:
+        legs_state = None
+    return {
+        "lever_cockpit": lever,
+        "lever_label": GEAR_LEVER_LABELS.get(lever, str(lever)),
+        "command": "up" if command == 0 else "down" if command == 1 else command,
+        "weight_on_wheels": bool(raw.get("wow")),
+        "legs": legs,
+        "legs_state": legs_state,
+    }
+
+
+@mcp.tool
+async def set_gear(command: Literal["up", "down"]) -> dict[str, Any]:
+    """Select the landing gear lever UP or DOWN (a pilot-monitoring action,
+    performed on the pilot flying's command).
+
+    Args:
+        command: "up" or "down".
+
+    Gear UP is refused while weight-on-wheels: the A320 gear lever latches
+    on the ground and no override is offered. Select gear up after liftoff
+    with a positive rate of climb.
+
+    The command goes through the aircraft's own latched entry point
+    (controls.gearDown), the same call the fpctl hardware makes — never a
+    direct lever write. With green hydraulic pressure the legs lock down in
+    about 16 s (mains; the nose arrives in about 12 s) and lock up in about
+    10.5 s (nose; the mains are faster, about 9 s); this tool verifies the
+    lever selection and reports the leg positions; confirm travel later via
+    get_state (flight.gear), the ECAM, or the gear lights.
+    """
+    if command not in ("up", "down"):
+        raise ToolError('gear command must be "up" or "down"')
+
+    before = await _gear_snapshot()
+    if command == "up" and before["weight_on_wheels"]:
+        raise ToolError(
+            "Unable gear up: weight-on-wheels. The gear lever latches on "
+            "the ground; select gear up after liftoff and positive climb. "
+            f"No change made (lever is {before['lever_label']}, legs "
+            f"{before['legs_state']})."
+        )
+
+    await FG.nasal(
+        "controls.gearDown(-1);" if command == "up" else "controls.gearDown(1);"
+    )
+
+    snap = None
+    for _ in range(20):
+        snap = await _gear_snapshot()
+        ok_command = snap["command"] == command
+        ok_lever = (
+            snap["lever_cockpit"] == 0
+            if command == "up"
+            else snap["lever_cockpit"] in (2, 3)
+        )
+        if ok_command and ok_lever:
+            break
+        await asyncio.sleep(0.1)
+    else:
+        raise ToolError(
+            "gear selection did not settle "
+            f"(lever={snap.get('lever_cockpit')!r}, "
+            f"command={snap.get('command')!r}). "
+            "Is the A320-family aircraft loaded and its FCS rules running?"
+        )
+    return {"gear": snap}
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
@@ -665,6 +939,13 @@ def main() -> None:
         "--fg-url",
         default=os.getenv("FG_HTTP", "http://127.0.0.1:8080"),
         help="FlightGear HTTP base URL (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=float(os.getenv("FG_TIMEOUT", "10")),
+        help="seconds FlightGear has to answer each HTTP request "
+        "(default: %(default)s)",
     )
     parser.add_argument(
         "--http",
@@ -684,7 +965,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    FG = FgLink(args.fg_url)
+    FG = FgLink(args.fg_url, timeout=args.timeout)
 
     if args.http:
         mcp.run(

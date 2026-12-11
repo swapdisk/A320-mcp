@@ -19,10 +19,13 @@ verified facts and exact property names over recollection.
 **A320-mcp** is a small Python **FastMCP** server that lets an LLM act as **pilot
 monitoring (PM)** for an Airbus A320-family aircraft in FlightGear.
 
-- The human is **pilot flying (PF)** and owns the stick, throttles, rudder,
-  brakes, gear, and flaps.
+- The human is **pilot flying (PF)** and owns the stick, thrust levers,
+  rudder, and brakes. Per Airbus CRM the thrust levers permanently belong to
+  the PF.
 - The LLM/PM handles non-latency-critical duties: reading state, setting FCU
-  targets, tuning radios, setting the transponder, and reporting back.
+  targets, tuning radios, setting the transponder, selecting flaps and
+  operating the gear on the PF's command, and reporting back. When a command
+  is unsafe (gear up on the ground), the PM challenges and refuses.
 - The PM is **request-driven**, not autonomous. Autonomy and policy live outside
   the MCP layer for now.
 - The server talks to FlightGear over its built-in HTTP interface, using the
@@ -52,17 +55,18 @@ Do not expose raw `setprop` or arbitrary Nasal to the LLM.
 
 ## 3. Repositories and paths
 
-| Path | Role | Current state (2026-12-08) |
+| Path | Role | Current state (2026-12-10) |
 | --- | --- | --- |
-| `~/swapdisk/A320-mcp` | This project: MCP server, README, skill | HEAD `4c515e5`; `fg_pm.py`, `requirements.txt`, `.gitignore`, `README.md`, `.venv/` |
+| `~/swapdisk/A320-mcp` | This project: MCP server, README, skill | HEAD `51cef61`; eight tools including flaps and gear; patient HTTP timeout (`FG_TIMEOUT`) |
 | `~/swapdisk/A320-family` | Local fork of the A320-family FlightGear aircraft; reference for FCU/FMGC behavior | Branch `dev`, HEAD `26555dec` (2026-11-23), revision 2509; untracked `Models/Liveries/PW-NEO/FP.xml` and `4k/FP-fuselage.png` |
-| `~/claude/fpctl` | Finished ESP32 hardware console firmware, protocol, and 3D models; reference | HEAD `4dee667` (2026-03-10); uncommitted `src/fpctl.ino` view-panning smoothing work |
+| `~/swapdisk/fpctl` | Bob's ESP32 hardware console firmware, protocol, and 3D models; reference | HEAD `c2bb952`, clean, current with upstream `main`; `fgfs/Protocol/fpctl.xml` matches the deployed file (fields 17/18 = `kts-display`/`mach-display`, field 21 = ALT managed dot) |
 
 Upstream A320-family: `https://github.com/legoboyvdlp/A320-family`.
 Bob's fork: `https://github.com/swapdisk/A320-family`.
 fpctl: `https://github.com/swapdisk/fpctl`.
 
-Do not confuse `/home/bmader/claude/fpctl` (hardware) with
+Use `~/swapdisk/fpctl` as the one and only fpctl reference; never any
+other local copy. Do not confuse it (hardware) with
 `/home/bmader/swapdisk/A320-mcp` (this MCP server).
 
 ### Environment snapshot
@@ -318,7 +322,13 @@ Behavior in the current A320-family `dev`:
   active preview.
 - `a320-indicators.xml` derives `fcu-spd-dash` from `show-spd ne 1` and
   defines `kts-display`/`mach-display` switches (preview when
-  `spd-managed eq 1`, actual otherwise).
+  `spd-managed eq 1`, actual otherwise). **The fpctl serial protocol reads
+  `kts-display`/`mach-display`** — both in the deployed
+  `/usr/share/flightgear/Protocol/fpctl.xml` and in the canonical repo
+  (`~/swapdisk/fpctl/fgfs/Protocol/fpctl.xml`, fields 17/18, plus a field
+  21 "ALT managed dot") — so the hardware mirrors managed previews
+  correctly: a knob-turn preview holds on the OLED for the full 10 s with
+  no snap-back, empirically verified 2026-12-10.
 - `a320.flightdeck.xml` reads `kts-display`/`mach-display` for the FCU text and
   gates the text visibility on `show-spd`.
 
@@ -394,6 +404,78 @@ The A320 Web MCDU demonstrates the pattern:
 
 Do not add MCDU tools until the FCU/radio toolset is stable.
 
+### 6.9 Flaps
+
+Verified against `Systems/a320-fcs.xml` (property-rule chain) and
+`Models/Instruments/Upper-ECAM/Upper-ECAM.nas` (display):
+
+- `/controls/flight/flaps` — the lever (0–1 analog; five detents at 0.2
+  steps: 0, 0.2, 0.4, 0.6, 0.8). fpctl writes `0.2 * leverPos` (fpctl.ino);
+  `set_flaps` writes the same values, so all three control paths (3D cockpit,
+  hardware, MCP) agree.
+- `/controls/flight/flaps-fixed` — the lever rounded to 4 decimals (a
+  float-noise guard, not a quantizer).
+- `/controls/flight/flaps-input` — quantized lever, 0..4: 0 = 0, 1 = 1/1+F,
+  2 = 2, 3 = 3, 4 = FULL. Thresholds [0.2,0.4), [0.4,0.6), [0.6,0.8), >=0.8.
+- `/controls/flight/flaps-1f-enable` — flip-flop selecting 1 vs 1+F. Reset
+  when the lever leaves detent 1 or IAS >= 210 kt (flaps auto-retract, per
+  FCOM). Armed on the 0->1 edge at IAS <= 100 kt, or on the 2/3/FULL->1 edge
+  below 210 kt. Arming is transition-conditional: decelerating through
+  100 kt while already in config 1 does NOT re-arm 1+F.
+- `/controls/flight/flaps-pos` — resolved configuration, 0..5: 0 up,
+  1 conf 1, 2 conf 1+F, 3 conf 2, 4 conf 3, 5 FULL. Drives the FMGC
+  (VFE/approach phase) and the ECAM text.
+- `/controls/flight/flaps-cmd`, `slats-cmd` — commanded surface degrees:
+  flaps 0/10/15/20/40 (FULL clipped by `/options/maxflap` — observed 35 in
+  Bob's install), slats 0/18/22/27. Since `fcs/flap-pos-norm` normalizes by
+  40, the norm tops out at 0.875 at FULL; read the degree properties.
+- Actual surface positions are in degrees: `/fdm/jsbsim/fcs/flap-pos-deg`
+  (0–40) and `/fdm/jsbsim/fcs/slat-pos-deg` (0–27), with normalized twins at
+  `fcs/flap-pos-norm` / `fcs/slat-pos-norm`. Note:
+  `/surface-positions/flap-pos-norm` is read by FMGC-b but never written by
+  this aircraft — do not use it for state.
+- Travel is hydraulic-rate-limited (`fcs/flap-pos-rate`, `fcs/slat-pos-rate`,
+  default 0.0 deg/s). Flaps move with green and/or yellow >= 1500 psi
+  (1.17 deg/s with both systems and both SFCC units; 0.583 with one system);
+  slats need blue and/or green >= 1500 psi plus SFCC availability. With
+  engines off and electric pumps off, a flap selection is stored (config and
+  commands) but the surfaces do not move until pressure is available.
+- The upper ECAM displays `flaps-pos` directly: blank, `1`, `1+F`, `2`, `3`,
+  `FULL`.
+
+### 6.10 Gear
+
+Verified against `Nasal/controls-override.nas`, `Systems/a320-fcs.xml`
+(gear channels, ~lines 973-1100), and live reads on 2026-12-09:
+
+- `/controls/gear/lever-cockpit` — the lever, four positions: `0` UP
+  latched, `1` up-side gate, `2` down-side gate, `3` DOWN latched. Driven
+  by the 3D lever axis (`Systems/a320-cockpit.xml`) and by the aircraft's
+  override of `controls.gearDown()`.
+- The aircraft overrides `controls.gearDown(d)`: `d<0` selects UP, `d>0`
+  DOWN, `d==0` (mod-up) re-latches (2 -> 3, 1 -> 0). **While
+  weight-on-wheels an UP selection is absorbed**: from DOWN the lever steps
+  to the down-side gate (2, still commanding DOWN) and springs back on
+  mod-up. This models the real lever's ground latch. fpctl sends
+  `controls.gearDown(±1)` without a mod-up, so its UP requests are also
+  absorbed on the ground.
+- `/controls/gear/lever` — derived operational command: `0` up (cockpit
+  <= 1), `1` down (cockpit >= 2); also mirrored to
+  `/controls/gear/gear-down` for the TOO LOW GEAR callout logic.
+- Air/ground logic: `/fdm/jsbsim/position/wow` (the
+  `pts.Fdm.JSBSim.Position.wow` alias the latch reads). Per-gear
+  `/gear/gear[N]/wow` exists too; the nose leg lifts first at rotation.
+- Travel: per-leg actuators with rate switches gated on green >= 1500 psi.
+  Extension: nose 0.0833/s (~12 s), mains 0.0625/s (~16 s — the long pole
+  for "three green"). Retraction: nose 0.0952/s (~10.5 s — the long pole
+  for up-and-locked), mains 0.1111/s (~9 s). Gravity extension: nose
+  ~60 s, mains ~45 s (lever + pilot axis g switch). Actuator outputs:
+  `/fdm/jsbsim/gear/unit[0..2]/pos-norm`.
+- The MCP's `set_gear` refuses UP while weight-on-wheels (challenge-grade
+  error, no override offered) and otherwise calls `controls.gearDown(±1)` —
+  the latch-aware path, same as fpctl. Never write `lever-cockpit`
+  directly: a raw write bypasses the ground latch (parking-lot crunch).
+
 ---
 
 ## 7. The MCP server: `fg_pm.py`
@@ -408,14 +490,19 @@ Do not add MCDU tools until the FCU/radio toolset is stable.
 | `set_altitude` | `(feet)` | Rounds to 100 ft, clamps 100–49,000, writes `input/alt`, verifies. |
 | `tune_radio` | `(kind="com"|"nav", radio, mhz)` | COM1–3 or NAV1–2 active frequency; validates ranges; verifies. |
 | `set_transponder` | `(code=None, mode=None)` | Four octal digits and/or mode; calls `fastSetCode`/`modeSwitch`; syncs id-code; accepts GROUND auto-mode; verifies. |
+| `set_flaps` | `(position)` | FLAPS lever detent 0/1/2/3/"FULL"; writes the same value fpctl sends; waits for the derived chain (`flaps-input` -> flip-flop -> `flaps-pos` -> cmds) to settle; reports the resolved config and surface positions; surface travel is async, confirm via `get_state`. |
+| `set_gear` | `(command)` | "up"/"down"; refuses UP while weight-on-wheels (the lever latch, as a PM challenge); calls the aircraft's latched `controls.gearDown`; verifies lever and command; reports legs and transit state; travel is async (~10.5 s retract, ~12 s extend). |
 
 Tool docstrings are the LLM's user interface. Keep them explicit about units,
 preconditions, side effects, and failure modes.
 
 ### 7.2 Design rules
 
-1. **No flight controls.** No tools for ailerons, elevator, rudder, throttles,
-   brakes, gear, or flaps. The human PF owns them.
+1. **No primary flight controls or thrust.** No tools for ailerons, elevator,
+   rudder, thrust levers, or brakes — the PF owns them permanently.
+   Configuration actions the real PM executes on the PF's call are in scope
+   (flaps and gear); the PM sets them only when commanded, and refuses
+   unsafe ones (gear UP on the ground).
 2. **Use the aircraft's entry points.** Prefer `fcu.FCUController.*`, `rmp.*`,
    `atc.*` over raw property writes. Raw writes bypass mode bookkeeping.
 3. **Verify every write.** `/run.cgi` returning `ok.` does not mean the Nasal
@@ -433,12 +520,17 @@ preconditions, side effects, and failure modes.
 ### 7.3 Code map
 
 - `FgLink`: HTTP transport, lock, JSON reads/writes, Nasal execution, error
-  translation.
-- Property maps: `SIM_PATHS`, `FLIGHT_PATHS`, `RADIO_PATHS`.
+  translation. Its per-request timeout defaults to 10 s and is configurable
+  via `FG_TIMEOUT` / `--timeout`; FlightGear only services HTTP in its main
+  loop, so a CPU-starved sim answers slowly and the client must be patient.
+- Property maps: `SIM_PATHS`, `FLIGHT_PATHS`, `RADIO_PATHS`, `FLAP_PATHS`,
+  `GEAR_PATHS` (plus the flap lever/config and gear lever maps in their
+  sections).
 - Adapter helpers: `_require_fcu`, `_fcu_snapshot`, `_radio_snapshot`,
+  `_flap_snapshot`, `_flap_selection_matches`, `_gear_snapshot`,
   `_check_range`, `_as_float`.
 - Tools: `get_state`, `set_speed`, `set_heading`, `set_altitude`, `tune_radio`,
-  `set_transponder`.
+  `set_transponder`, `set_flaps`, `set_gear`.
 - `main`: CLI flags `--fg-url`, `--http`, `--host`, `--port`; stdio by default.
 - Lifespan closes the HTTP client.
 
@@ -512,6 +604,7 @@ Environment variables:
 | Variable | Default |
 | --- | --- |
 | `FG_HTTP` | `http://127.0.0.1:8080` |
+| `FG_TIMEOUT` | `10` (seconds per HTTP request) |
 | `MCP_HOST` | `127.0.0.1` |
 | `MCP_PORT` | `8765` |
 
@@ -565,6 +658,9 @@ get_state()
 set_altitude(feet=24000)
 set_speed(knots=250, mode="selected")
 set_heading(degrees=280, mode="selected")
+set_flaps(position=1)
+set_gear(command="up")
+set_gear(command="down")
 tune_radio(kind="com", radio=1, mhz=121.8)
 set_transponder(code="4271", mode="ALTITUDE")
 get_state()
@@ -575,6 +671,13 @@ Expected notes:
 - `set_altitude` rounds to 100 ft.
 - Transponder mode may read back `GROUND` on the ground.
 - `set_speed`/`set_heading` return the full FCU snapshot after the change.
+- While parked, `set_flaps(1)` resolves to 1+F (IAS <= 100 kt); expect config
+  `1+F` in the readback and on the ECAM. The tool reports surface positions
+  but does not wait for surface travel.
+- While parked, `set_gear("up")` raises the WOW-guard refusal — verify the
+  gear state is unchanged — and `set_gear("down")` is a benign verify. The
+  gear transit itself is tested after liftoff (legs lock down in ~16 s,
+  mains being the long pole; lock up in ~10.5 s, nose being the long pole).
 - A failure should explain which precondition is missing.
 
 ---
@@ -635,6 +738,47 @@ Do not launch FlightGear or touch the hardware without Bob's go-ahead.
   rule.**
 - **Altitude** is always selected; `ALTPush`/`ALTPull` in this sim change
   vertical mode, not increment size.
+- **Flaps 1 vs 1+F arming is transition-conditional** (0->1 at <=100 kt,
+  2/3/FULL->1 below 210 kt); decelerating through 100 kt while already in
+  config 1 does not re-arm 1+F. Reset at 210 kt or when leaving detent 1.
+- **Flap readback is two-stage:** `flaps-input`/`flaps-pos`/commands are
+  per-frame property rules (settle within ~0.2 s); the surfaces themselves
+  travel for seconds — confirm via `get_state` or the ECAM.
+- **Gear UP is absorbed on the ground** by the aircraft's override of
+  `controls.gearDown` (lever 3 -> 2 -> 3, still commanding DOWN);
+  `set_gear` refuses up-front with the same reason. Never write
+  `/controls/gear/lever-cockpit` directly — a raw write bypasses the latch.
+- **Use `/fdm/jsbsim/position/wow` for air/ground logic** (what
+  `controls.gearDown` checks); per-gear `/gear/gear[N]/wow` lifts nose-first
+  at rotation.
+- **FlightGear services HTTP in its main loop.** Under CPU contention
+  (Bob's background workloads) the httpd queues requests — the accept
+  backlog grows and answers arrive in seconds. "Cannot reach FlightGear"
+  during a busy session usually means contention, not a dead sim. The
+  client default is a patient 10 s per request (`FG_TIMEOUT` /
+  `--timeout`); verified live 2026-12-10 after the 2 s default failed
+  repeatedly while a 1.5 s patient curl succeeded.
+- **Pause freezes the FDM, not the API.** While paused, FlightGear still
+  services HTTP/telnet and executes Nasal, but JSBSim FCS property rules
+  and actuators are frozen. Property writes and `/run.cgi` commands land
+  instantly (levers latch), while derived chains (`flaps-input`/`flaps-pos`,
+  the gear operational `lever`, surface commands) wait for frames —
+  verified live 2026-12-10: `set_gear("down")` while paused latched the
+  lever to DOWN but the operational command stayed "up", the tool's
+  settle-verification correctly failed, and on unpause the gear extended
+  to three-green with no further command — the queued physical action,
+  verified end to end (legs to [1,1,1] about 16 s after time resumed).
+  Treat "did not settle" plus `sim/freeze/master` true as this signature:
+  half-applied state, deferred execution on unpause. (One sample also
+  caught freeze/master still true with the FDM already running — the flag
+  can race the actual FDM state around the unpause keystroke.)
+- **Use only the canonical fpctl repo, `~/swapdisk/fpctl`.** Analyzing a
+  stale local copy of the repo produced a wrong snap-back prediction on
+  2026-12-10 (the stale copy mapped the serial protocol to `kts`/`mach`
+  instead of the `kts-display`/`mach-display` actually deployed and
+  committed). The canonical repo matches the deployed protocol, and the
+  hardware preview behavior was verified correct live (full 10 s preview,
+  no snap-back).
 - **NAV indices are not one-to-one with A320 labels:** `nav[0]` is LS1/ILS,
   `nav[2]` VOR1, `nav[3]` VOR2. The MCP's `nav 1/2` maps to `nav[0]/nav[1]`.
 - **Transponder auto-GROUND** while weight-on-wheels for ON/ALTITUDE.
@@ -692,6 +836,52 @@ Ordered by value and risk:
   were extended and grounded in `ITAF.setLatMode`/`setVertMode` (including
   `9: OFF`), and the FlightGear-unreachable hint now prints the configured
   `--httpd` address instead of hardcoded 8080.
+- **2026-12-09** — Added `set_flaps` (detents 0/1/2/3/FULL): a PM action on
+  the PF's command, per the CRM review — thrust levers stay PF-only
+  permanently; gear is planned next. `get_state` flight block now reports
+  the flap lever, resolved configuration (1 vs 1+F included), surface
+  commands, and surface positions. The flap model was verified against
+  `Systems/a320-fcs.xml` and the ECAM rendering; docs now use "thrust
+  levers" (Airbus vernacular) rather than "throttles".
+- **2026-12-09** — Live transit tests with engines at idle (hydraulics up):
+  `set_flaps(1)` — surfaces to 10°/18° at the commanded 1.17/1.35 deg/s, and
+  `set_flaps("FULL")` — to 35°/27°, resolving `/options/maxflap` = 35. Flap
+  selection and transit behavior fully match the FCS model.
+- **2026-12-09** — Added `set_gear` ("up"/"down"): PM action on the PF's
+  call with a weight-on-wheels guard on UP (the tool deliberately refuses —
+  matching both the PM's challenge duty and the aircraft's own lever latch
+  in `controls-override.nas`). Commands go through the latched
+  `controls.gearDown(±1)` entry point, same as fpctl; never a direct
+  `lever-cockpit` write. `get_state` flight block now reports the lever,
+  command, air/ground state, and per-leg positions.
+- **2026-12-10** — Airborne gear tests passed: gate refusal + benign verify,
+  three-green extension in ~16–18 s (mains the long pole, 0.0625/s), up-and-
+  locked retraction in ~11–12 s (mains lead at 0.1111/s, nose 0.0952/s).
+  Transponder auto-flipped GROUND→ALTITUDE at liftoff and the FMA came
+  alive (LNAV / ALT HLD), confirming the WOW mechanism and engaged-mode
+  labels. Per-leg gear rates corrected in the docs (previous figures were
+  nose-channel only). Client HTTP timeout raised from a hard-coded 2 s to a
+  configurable patient default (10 s, `FG_TIMEOUT` / `--timeout`) after
+  repeated timeouts during CPU contention while patient direct requests
+  succeeded.
+- **2026-12-10** — Managed speed engaged and captured live in cruise
+  (220→250 kt, window dashed + dot lit, A/THR and ALT HLD stable). With
+  fpctl connected, a knob-turn preview test showed **no snap-back on the
+  hardware OLED**, disproving the old snap-back prediction. Root cause of
+  the bad prediction: the analysis had used a stale local copy of the
+  fpctl repo; the canonical repo `~/swapdisk/fpctl` (current with upstream
+  `main`, HEAD `c2bb952`) matches the deployed protocol — fields 17/18
+  read `kts-display`/`mach-display`, and the "ALT managed dot" is
+  upstream commit `7b132e8`. Docs now reference `~/swapdisk/fpctl` as the
+  one and only fpctl copy.
+- **2026-12-10** — Pause-trap test (sim frozen at Bob's request):
+  `set_gear("down")` while paused latched the lever to DOWN but the frozen
+  FCS left the operational command "up"; the tool's settle-verification
+  correctly rejected the half-applied state instead of reporting a false
+  success. **Verified on unpause: the latched lever executed — the gear
+  extended to three-green with no further tool call**, confirming the
+  queued-action mechanism end to end. Proposed follow-up: pause-aware
+  settle errors in the write tools.
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.

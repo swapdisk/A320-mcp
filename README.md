@@ -2,8 +2,10 @@
 
 A small, deliberately narrow [FastMCP](https://gofastmcp.com/) server that lets
 an LLM act as **pilot monitoring (PM)** for an Airbus A320-family aircraft in
-FlightGear. The human remains pilot flying: this server has no tools for the
-stick, throttles, rudder, brakes, gear, or flaps.
+FlightGear. The human remains pilot flying and owns the stick, thrust levers,
+rudder, and brakes: this server has no tools for them. Flaps are a
+pilot-monitoring action performed on the PF's command, as in a real Airbus
+crew.
 
 It talks to FlightGear's built-in HTTP interface ("Phi"):
 
@@ -28,9 +30,13 @@ Implemented for the first ground test:
 | `set_altitude` | Selected altitude window |
 | `tune_radio` | COM1–3 or NAV1–2 active frequency |
 | `set_transponder` | Squawk code and/or mode |
+| `set_flaps` | FLAPS lever detent (0, 1, 2, 3, FULL); the aircraft resolves 1 vs 1+F |
+| `set_gear` | Gear lever UP/DOWN; refuses UP while weight-on-wheels, like the real lever latch |
 
-Deliberately not implemented yet: vertical speed/FPA, AP/FD/A-THR pushbuttons,
-LOC/APPR arming, MCDU entry, checklists, and any flight-control surface.
+Deliberately not implemented: the stick, thrust levers, rudder, and brakes —
+per Airbus CRM the thrust levers permanently belong to the PF. Also not yet:
+vertical speed/FPA, AP/FD/A-THR pushbuttons, LOC/APPR arming, MCDU entry,
+and checklists.
 
 ## Install
 
@@ -81,6 +87,7 @@ Configuration:
 | Variable / flag | Default | Meaning |
 | --- | --- | --- |
 | `FG_HTTP` / `--fg-url` | `http://127.0.0.1:8080` | FlightGear HTTP base URL |
+| `FG_TIMEOUT` / `--timeout` | `10` | Seconds FlightGear has to answer each HTTP request; raise it when the sim runs under heavy CPU load |
 | `MCP_HOST` / `--host` | `127.0.0.1` | MCP HTTP bind address (with `--http`) |
 | `MCP_PORT` / `--port` | `8765` | MCP HTTP port (with `--http`) |
 
@@ -127,6 +134,9 @@ stdio, or at `http://127.0.0.1:8765/mcp` when running with `--http`.
 set_altitude(feet=24000)
 set_speed(knots=250, mode="selected")
 set_heading(degrees=280, mode="selected")   # needs AP or FD engaged
+set_flaps(position=1)                       # parked: ECAM shows 1+F
+set_gear(command="up")                      # refused: lever latches on ground
+set_gear(command="down")                    # already down: benign verify
 tune_radio(kind="com", radio=1, mhz=121.8)
 set_transponder(code="4271", mode="ALTITUDE")
 get_state()
@@ -135,6 +145,16 @@ get_state()
 Notes:
 
 - `set_heading` needs the AP or FD engaged; otherwise it raises.
+- `set_flaps(1)` while parked selects configuration 1+F (indicated speed is
+  below the 100 kt threshold); the surfaces take a few seconds to travel.
+  If you fly with fpctl, note its flap lever is an absolute-position control:
+  after an MCP flaps change the physical lever will not match the sim until
+  you move it again.
+- `set_gear("up")` is refused while weight-on-wheels, matching the
+  aircraft's own lever latch (it refuses exactly like the PM should). The
+  transit itself is tested after liftoff: the legs lock down in about 16 s
+  (mains; nose about 12 s) and lock up in about 10.5 s (nose; mains about
+  9 s).
 - Managed speed needs a cruise speed and cost index in the FMGC. On a cold
   aircraft, use `mode="selected"`.
 - Managed heading needs an active flight plan with a valid TO waypoint, plus
@@ -149,12 +169,14 @@ Notes:
 
 | Symptom | Likely cause |
 | --- | --- |
-| `cannot reach FlightGear at ...` | `--httpd` not enabled, wrong host/port, or FG not running |
+| `cannot reach FlightGear at ...` | `--httpd` not enabled, wrong host/port, or FG not running; also a busy sim starving its HTTP server — raise `FG_TIMEOUT` |
 | `FlightGear property not found` | Wrong aircraft loaded, or A320 systems not initialized yet |
 | `The FCU is not working` | Aircraft unpowered, avionics off, or FCU not yet initialized |
 | `managed speed unavailable` | No CRZ speed / cost index in the FMGC; use selected |
 | `managed heading unavailable` | No active waypoint, or AP/FD off; use selected |
 | `transponder code did not take` | ATC panel not initialized, or wrong aircraft |
+| `flaps selection did not settle` | A320-family FCS rules not running, or another writer moved the lever |
+| `Unable gear up: weight-on-wheels` | Working as designed — the gear lever latches on the ground; test transit airborne |
 
 ## Security
 

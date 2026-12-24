@@ -368,11 +368,31 @@ working after an upstream merge, check those initializers and the
 ### 6.5 Altitude
 
 - `input/alt` is always a selected target. The ALT window does not use the
-  managed/selected dash behavior.
+  managed/selected dash behavior. It **defaults to 10,000 ft until first set**
+  (`FMGC-b.nas` initNode) — an aircraft that took off with the window untouched
+  is climbing to 10,000.
 - The sim clamps altitude to 100–49,000 ft. The MCP tool rounds to 100 ft.
 - In this sim, `ALTPush` sets `input/vert = 8` and `ALTPull` sets `input/vert = 4`;
   those are vertical-mode transitions, not 100/1000 ft increment changes. Do not
   model a simple "altitude knob push/pull" as an increment toggle in the MCP.
+- **Window-change semantics** (FMGC-b.nas "Altitude Capture/Sync Logic";
+  managed row live-verified 2026-12-24): the guidance target `Internal.alt`
+  live-syncs to `input/alt` every loop tick in selected modes (output vert
+  1/4/5/7 with `/it-autoflight/internal/managed-mode-on` false), so
+  SPD CLB/SPD DES/V/S/FPA chase window changes and ALT CAP arms automatically
+  approaching them. The sync is skipped while managed-mode-on is true (managed
+  CLB/DES keep their engagement target — a `set_altitude` change does nothing
+  until a pull/push re-engages) and while output vert is 0 (ALT HLD/CAP hold
+  the captured altitude). The capture logic also refuses a target behind the
+  aircraft's vertical speed ("Don't capture if we are going the wrong way") —
+  a window change across the current altitude does nothing until re-engagement.
+- **Output vert 4 is two modes**: managed CLB/DES (ALT push, or the takeoff
+  T/O CLB → `checkClbMode` → `setVertMode(8)` transition; FMA "CLB"/"DES") and
+  open SPD CLB/SPD DES (ALT pull). `fcu.vertical.managed` and
+  `vert_engaged_label` ("CLB_DES" vs "SPD_CLB"/"SPD_DES") disambiguate them in
+  every FCU snapshot. The old static "FLCH" label could not — it made a managed
+  CLB read as open FLCH mid-flight (2026-12-24) and misled the PM into
+  expecting a window change to retarget it.
 
 ### 6.6 Radios
 
@@ -943,6 +963,77 @@ Nasal memory, default page `door`) — the screenshot shows it.
   index into the full route. Live check matched Bob's ND readout exactly
   (ESELL 2.3 NM 267°, next KRDU-23L).
 
+### 6.15 FMGC flight plan: DIR TO internals (issue #442 fix)
+
+Side project Bob asked for (the one sanctioned change to the A320-family
+reference repo): GitHub issue #442 — after DIR TO, the AP turned back
+toward the stale T-P instead of flying the direct leg. All changes live
+in `Nasal/FMGC/flightplan.nas` on the `scratch` branch (working tree;
+Bob handles commit + PR upstream). This section was lost once when an
+uncommitted working tree was reset by the PR #3/#4 merge (2026-12-24)
+— re-applied; commit doc changes before merging.
+
+**How DIR TO works now** (`directTo`, plus INSERT via
+`destroyTemporaryFlightPlan`):
+
+- `directTo(waypointGhost, plan)` runs at DIR TO-page selection time on
+  the TMPY plan (DIRTO.nas calls it right after `makeTmpy()`); INSERT
+  then runs `destroyTemporaryFlightPlan(n, 1)`. Three cases:
+  1. Target not in plan: insert T-P + target + DISCONT at
+     `currentToWptIndex`; `DirToIndex[plan] = cw + 1`.
+  2. Target ahead in plan: `insertTP` at the target, `deleteTillIndex`
+     removes the bypassed legs from the current TO onward.
+  3. Target at/behind the current TO (the secondary bug): erase the
+     previous DIR TO's abandoned branch first, then insert T-P before
+     the target.
+- INSERT (`destroyTemporaryFlightPlan`, a == 1): refreshes the T-P at
+  `dirToIndex - 1` to the aircraft's current position (identity check
+  `wp.id == "T-P"`) so the direct leg starts at the aircraft, sets
+  `currentToWptIndex = dirToIndex` (the target becomes the TO waypoint,
+  T-P the FROM), then clears `DirToIndex[n] = nil`.
+- **`DirToIndex` is per-plan**: `[nil, nil, nil, nil]` (plans 0-3;
+  Simbrief's plan 3 never sets one). It was a bare scalar before — the
+  plan-3 caller (SimbriefParser) crashed the old code.
+
+**Finding the abandoned branch** (behind-target case): at the next
+`directTo` call `DirToIndex[plan]` is nil (cleared at INSERT), so the
+old branch is located structurally — `oldTargetIdx` is
+`DirToIndex[plan]` if set (a stacked, un-INSERTed DIR TO), else `cw`;
+its T-P sits at `oldTargetIdx - 1`, its DISCONT at `oldTargetIdx + 1`:
+
+- Case-1 branch (out-of-plan target): delete DISCONT, target, T-P
+  (backwards) — the target was inserted by DIR TO and is abandoned
+  with its branch.
+- Case-2 branch (in-plan target): delete only the T-P — the old target
+  is an original route fix and gets re-flown after turning back.
+- Original route fixes between the new target and the aircraft always
+  stay (they will be re-flown). DIR TO to the fix already being flown
+  (`indexWP == oldTargetIdx`) is a re-anchor: keep the existing T-P
+  (INSERT refreshes its position), insert one only if none exists.
+
+Waypoint identity conventions (same as the rest of the file):
+`wp.id == "T-P"`, `wp.id == "DISCONTINUITY"`.
+
+The page-distance tail uses `getWP(me.DirToIndex[plan])`, not
+`currentToWptIndex + 1` — during TMPY, `currentToWptIndex` still
+reflects the active plan and can point past the revised plan (nil
+after a behind-target DIR TO).
+
+**Known remaining gap** (pre-existing upstream, not fixed, untested):
+two consecutive DIR TOs to out-of-plan fixes with an INSERT between
+them — Case 1 never cleans the previous branch, so the old
+T-P/target/DISCONT strand between the new branch and the route
+rejoin. Steering still works (the new T-P is the one refreshed at
+INSERT); the orphans are route garbage after the new target. Fixing
+it needs Case 1's insertion index rebased (deleting the old branch
+shifts `currentToWptIndex`'s referent); deferred until observed live.
+
+**Status**: nasal-parse-clean (`/usr/bin/nasal flightplan.nas` →
+runtime error at line 7's `geo` means the whole file parsed). Awaiting
+sim restart (Bob's action — never start fgfs myself, §2) and live
+retest: (a) DIR TO to a new fix (regression), (b) DIR TO to a passed
+waypoint (branch cleanup: no orphan T-P/KUNV, route rejoined).
+
 ---
 
 ## 7. The MCP server: `fg_pm.py`
@@ -959,7 +1050,7 @@ Behavior column. Defaults match the MCP schema clients see.
 | `get_state` | `()` | Snapshot of sim (aircraft, paused flag, **sim clock**: `time.gmt` date-time, `time.gmt_string` HH:MM:SS Zulu, `time.speed_up` rate — flight time, not wall time; route-manager ETAs use it), flight, situation (fuel, baro, QNH, wind, parking brake, autobrake, speedbrake, route telemetry: TO/next waypoint, distance remaining), **efis (both panels: mode, range, overlays, navaid selectors)**, FCU, AP/FMA, radios (frequencies, courses, transponder), warnings. Every setting tool's state is visible here. |
 | `set_speed` | `(knots=None, mach=None, mode="selected")` | Selected speed (exactly one of knots/mach) or managed speed (omit both). Switches knots/Mach via `IASMach`; pulls if managed; writes the target; ensures `show-spd=1`; verifies readback. |
 | `set_heading` | `(degrees, mode="selected")` | Selected heading (pulls; accepts HDG 0 or HDG_HLD 3 — both engage as HDG, per FCU.nas; writes 0–359) or managed/NAV (`HDGPush`, verifies `input/lat == 1`). |
-| `set_altitude` | `(feet)` | Rounds to 100 ft, clamps 100–49,000, writes `input/alt`, verifies. |
+| `set_altitude` | `(feet)` | Knob turn: rounds to 100 ft, clamps 100–49,000, writes `input/alt`, verifies; defaults to 10,000 until first set. Mode-dependent follow-through (§6.5, managed row live-verified 2026-12-24): managed CLB/DES keeps its engagement target (re-engage via `set_vertical_mode` for the new window to take effect), ALT HLD/CAP ignores the window until pull/push, selected SPD CLB/SPD DES/V/S/FPA track the window live and auto-capture (a change across the current altitude needs re-engagement — wrong-way guard). |
 | `tune_radio` | `(kind, radio, mhz)` | COM1–3 or NAV1–2 active frequency; `kind` is "com" or "nav"; validates ranges; verifies. |
 | `set_transponder` | `(code=None, mode=None)` | Four octal digits and/or mode; calls `fastSetCode`/`modeSwitch`; syncs id-code; accepts GROUND auto-mode; verifies. |
 | `set_flaps` | `(position)` | FLAPS lever detent 0/1/2/3/"FULL"; writes the same value fpctl sends; waits for the derived chain (`flaps-input` -> flip-flop -> `flaps-pos` -> cmds) to settle; reports the resolved config and surface positions; surface travel is async, confirm via `get_state`. |
@@ -968,7 +1059,7 @@ Behavior column. Defaults match the MCP schema clients see.
 | `set_autopilot` | `(ap1=None, ap2=None, athr=None, fd1=None, fd2=None)` | Engage/disengage via `FCUController` toggles, skipped when already matching, verified on the engaged `output/*` nodes; pause-aware. |
 | `set_vertical_speed` | `(fpm)` | Switches the display out of TRK/FPA if needed (TRKFPA), engages via `VSPull`, writes the knob-rounded target, replicates the `vs-fcu-display` window format; verified on input and engaged output; airborne-only; pause-aware. |
 | `set_fpa` | `(degrees)` | Switches the display to TRK/FPA if needed, engages via `VSPull`, writes the 0.1°-rounded target clamped ±9.9; verified; airborne-only; pause-aware. |
-| `set_vertical_mode` | `(mode)` | "open" = ALT knob pull → FLCH (SPD CLB/SPD DES), "managed" = ALT knob push → CLB/DES (both engage through output vert 4 per the FMGC source); direction automatic from altDiff; ALT CAP within 250 ft; airborne-only; pause-aware. |
+| `set_vertical_mode` | `(mode)` | "open" = ALT knob pull → FLCH (SPD CLB/SPD DES), "managed" = ALT knob push → CLB/DES (both engage through output vert 4 per the FMGC source); direction automatic from altDiff; ALT CAP within 250 ft; re-engaging re-reads the window — managed modes don't track `set_altitude` changes (§6.5); airborne-only; pause-aware. |
 | `set_speedbrake` | `(position)` | down/arm/half/full: writes the lever axis and ARM latch in the aircraft's required order (latch cancels past 0.1); settle-verifies the derived lever mapping; pause-aware; reports deployment. fpctl has no speedbrake control. |
 | `set_baro` | `(std=False, inhg=None, hpa=None)` | QNH to main + IESI in agreement, or STD via the aircraft's own `toggleSTD`/`toggleSTDIESI`; std flags cleared for QNH; readback verified. Provide either std=True or exactly one of inhg=/hpa= — never both (the tool raises). |
 | `set_course` | `(unit, degrees)` | LS1/VOR1/VOR2 course write + readback (the RAD NAV values). |
@@ -1406,6 +1497,13 @@ Do not launch FlightGear or touch the hardware without Bob's go-ahead.
   is documented as a legitimate monitoring target. Airbus-numbered
   names in paths are spelled out (`/systems/fadec/control-1/detent`
   is Engine 1's) — only bracketed arrays carry the 0-index.
+- **Bound level-off waits on both sides.** A wait like
+  `altitude >= 7950 and vs <= 2 fps` has no upper bound — it fires
+  during the *capture of the wrong target* (live 2026-12-24: it
+  returned at 9,982 ft while the aircraft leveled at the old 10,000
+  target, dressing up correct managed-mode behavior as a bug). Wait
+  for the specific level: `7950 <= alt <= 8050` plus the vertical-speed
+  settling condition, or better, the chrono-threshold pattern (§8.5).
 - **Never use bare numeric leaf names in property paths.** FG gives
   numeric path segments INDEX semantics: `getNode("/pm/mcdu/readback/1", 1)`
   does not create a node named "1" — it creates/addresses an indexed
@@ -2014,6 +2112,26 @@ Ordered by value and risk:
   limit). The chrono threshold is identified as the canonical first
   event for the future push-event system. Doc-only change; suite
   unchanged at 128/128.
+- **2026-12-24** — Muse flight test post-mortem (managed-CLB window
+  event). Live finding: `set_altitude` during managed CLB does not
+  retarget (the guidance keeps its engagement target; FMGC-b.nas skips
+  the window sync while `internal/managed-mode-on` is true), and the
+  snapshot's static "FLCH" label for output vert 4 masked the mode —
+  it read as open FLCH with FMA "CLB" alongside. Fixes: `_fcu_snapshot`
+  now reads `/it-autoflight/internal/managed-mode-on`, adds
+  `fcu.vertical.managed`, and splits the vert-4 engaged label into
+  "CLB_DES" (managed) vs "SPD_CLB"/"SPD_DES" (open, direction from the
+  FMA text); `set_altitude`'s docstring replaced with the
+  mode-dependent semantics (managed/ALT/selected/none plus the
+  wrong-way guard); `set_vertical_mode` docstring notes that
+  re-engagement re-reads the window. §6.5 documents the source
+  semantics and the 10,000 ft window default; §10 adds the
+  bounded-wait pitfall the event exposed. Suite 129/129 (new
+  `test_vertical_label_splits_managed_from_open` plus label/managed
+  asserts in the open/managed engagement tests). Also: the 2026-12-23
+  §6.15 DIR TO section and changelog entry were lost when the
+  uncommitted working tree was reset by the PR #3/#4 merge — both
+  re-applied today (lesson: commit doc changes before merging).
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.

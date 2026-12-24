@@ -26,7 +26,7 @@ That means the PM uses the **same FCU code path** as the 3D cockpit and the
 | `get_state` | Flight, sim clock (Zulu time + sim rate — flight time, not wall time), EFIS panels (both sides), FCU, AP/FMA, radios (freqs + courses), transponder, situation (fuel, baro, wind, route telemetry, brakes), and warnings — every setting tool's state visible |
 | `set_speed` | Selected speed (kt or Mach), or managed speed |
 | `set_heading` | Selected heading, or managed heading / NAV |
-| `set_altitude` | Selected altitude window |
+| `set_altitude` | Selected altitude window (knob turn); managed CLB/DES and ALT HLD/CAP don't act on it until pull/push, selected SPD CLB/SPD DES/V/S/FPA track it live |
 | `tune_radio` | COM1–3 or NAV1–2 active frequency |
 | `set_transponder` | Squawk code and/or mode |
 | `set_flaps` | FLAPS lever detent (0, 1, 2, 3, FULL); the aircraft resolves 1 vs 1+F |
@@ -35,7 +35,7 @@ That means the PM uses the **same FCU code path** as the 3D cockpit and the
 | `set_autopilot` | AP1/AP2, A/THR, FD1/FD2 — verified on the engaged output state |
 | `set_vertical_speed` | Engage V/S and set the target rate (airborne only, knob-rounded) |
 | `set_fpa` | Engage FPA and set the target angle (airborne only, TRK/FPA handled) |
-| `set_vertical_mode` | ALT knob pull (open climb/descent, FLCH) or push (managed CLB/DES) |
+| `set_vertical_mode` | ALT knob pull (open climb/descent, FLCH) or push (managed CLB/DES); re-engaging re-reads the window — managed modes don't track set_altitude changes |
 | `set_speedbrake` | Lever DOWN/ARM/HALF/FULL; ARM auto-deploys ground spoilers at touchdown (fpctl has no speedbrake control) |
 | `set_baro` | QNH (inHg or hPa) or STD; main and standby in agreement |
 | `set_course` | LS1 / VOR1 / VOR2 selected course (the RAD NAV values) |

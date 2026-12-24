@@ -467,17 +467,36 @@ async def _require_fcu() -> None:
 
 
 async def _fcu_snapshot() -> dict[str, Any]:
-    inputs, outputs, custom, text = await asyncio.gather(
+    inputs, outputs, custom, text, internal = await asyncio.gather(
         FG.children("/it-autoflight/input"),
         FG.children("/it-autoflight/output"),
         FG.children("/it-autoflight/custom"),
         FG.children("/it-autoflight/text"),
+        FG.children("/it-autoflight/internal"),
     )
 
     lat_mode = inputs.get("lat")
     vert_mode = inputs.get("vert")
     lat_engaged = outputs.get("lat")
     vert_engaged = outputs.get("vert")
+
+    # Output vert 4 serves two real modes: managed CLB/DES (ALT push, or
+    # the takeoff T/O CLB -> checkClbMode transition; FMA "CLB"/"DES")
+    # and open SPD CLB/SPD DES (ALT pull; FMA "SPD CLB"/"SPD DES"). The
+    # static "FLCH" label cannot tell them apart, and the two modes
+    # answer a window change differently — managed keeps its engagement
+    # target, selected tracks the window live. Split the label with the
+    # managed flag, direction from the FMA text (live-verified
+    # 2026-12-24: managed CLB labeled "FLCH" misled the PM mid-flight).
+    managed_vert = bool(internal.get("managed-mode-on"))
+    vert_engaged_label = VERT_MODE_LABELS.get(vert_engaged, str(vert_engaged))
+    if vert_engaged == 4:
+        if managed_vert:
+            vert_engaged_label = "CLB_DES"
+        else:
+            vert_engaged_label = (
+                "SPD_DES" if "DES" in (text.get("vert") or "") else "SPD_CLB"
+            )
 
     return {
         "speed": {
@@ -503,7 +522,8 @@ async def _fcu_snapshot() -> dict[str, Any]:
             "mode": vert_mode,
             "mode_label": VERT_MODE_LABELS.get(vert_mode, str(vert_mode)),
             "vert_engaged": vert_engaged,
-            "vert_engaged_label": VERT_MODE_LABELS.get(vert_engaged, str(vert_engaged)),
+            "vert_engaged_label": vert_engaged_label,
+            "managed": managed_vert,
             "vs_fpm": inputs.get("vs"),
             "fpa_deg": inputs.get("fpa"),
             "display_string": outputs.get("vs-fcu-display"),
@@ -776,10 +796,29 @@ async def set_heading(
 
 @mcp.tool
 async def set_altitude(feet: int) -> dict[str, Any]:
-    """Set the FCU selected altitude in feet (100-49000, rounded to 100 ft).
+    """Set the FCU altitude window in feet (100-49000, rounded to 100 ft)
+    — turning the ALT knob. The window defaults to 10,000 ft until first
+    set.
 
-    Altitude is always a selected target in the A320; this does not change the
-    engaged vertical mode. It simply sets the window value.
+    What follows depends on the engaged vertical mode (read it via
+    get_state: fcu.vertical.managed and vert_engaged_label, fcu.fma.vert):
+    - Managed CLB / DES: the window is not tracked while engaged — the
+      guidance keeps the target from engagement. For the new target to
+      take effect, follow with set_vertical_mode "managed" (push,
+      re-syncs) or "open" (pull, SPD CLB/SPD DES toward the new window).
+    - ALT HLD / ALT CAP: the window does nothing until you pull or push
+      (set_vertical_mode "open"/"managed", or engage V/S / FPA).
+    - SPD CLB / SPD DES / V/S / FPA (selected): the guidance tracks the
+      window live and captures it automatically (ALT CAP) approaching
+      it. Same-direction retargets need nothing further.
+    - No vertical mode engaged: preselects the target for the next
+      engagement.
+
+    A window change across the current altitude does not auto-capture
+    (the capture logic ignores a target behind the aircraft's vertical
+    speed) — re-engage via set_vertical_mode, which picks climb or
+    descent from the window at engagement (ALT CAP if within 250 ft).
+    Turn the knob first, then pull/push.
     """
     await _require_fcu()
 
@@ -1498,8 +1537,11 @@ async def set_vertical_mode(mode: Literal["open", "managed"]) -> dict[str, Any]:
     The direction is automatic: climb if the window is above, descend
     if below. With the window within 250 ft of the current altitude,
     the aircraft captures directly (ALT CAP). Set the window first with
-    set_altitude. Engages only while airborne with the FD or AP on,
-    like V/S and FPA.
+    set_altitude. Re-engaging while a managed CLB/DES is already active
+    re-reads the window and re-syncs the target — a plain set_altitude
+    change is not tracked in managed modes (see set_altitude for how
+    each mode treats window changes). Engages only while airborne with
+    the FD or AP on, like V/S and FPA.
     """
     await _require_fcu()
     await _require_airborne(

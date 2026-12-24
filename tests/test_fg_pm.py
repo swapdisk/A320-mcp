@@ -1653,6 +1653,8 @@ async def test_set_vertical_mode_open_descent(mock):
     assert v["mode"] == 4
     assert v["mode_label"] == "FLCH"
     assert v["vert_engaged"] == 4
+    assert v["managed"] is False
+    assert v["vert_engaged_label"] == "SPD_DES"
     assert r["fcu"]["fma"]["vert"] == "SPD DES"
 
 
@@ -1673,6 +1675,8 @@ async def test_set_vertical_mode_managed_descent(mock):
     v = r["fcu"]["vertical"]
     assert v["mode"] == 8  # input/vert = 8 (CLB/DES)
     assert v["vert_engaged"] == 4  # engages through FLCH per FMGC source
+    assert v["managed"] is True
+    assert v["vert_engaged_label"] == "CLB_DES"
     assert r["fcu"]["fma"]["vert"] == "DES"
 
 
@@ -1682,6 +1686,31 @@ async def test_set_vertical_mode_managed_climb(mock):
     mock.set_prop("/it-autoflight/input/alt", 5000)
     r = await fg_pm.set_vertical_mode(mode="managed")
     assert r["fcu"]["fma"]["vert"] == "CLB"
+
+
+async def test_vertical_label_splits_managed_from_open(mock):
+    # Regression (live 2026-12-24): output vert 4 serves managed CLB/DES
+    # and open SPD CLB/SPD DES. The old static "FLCH" label made a
+    # managed CLB read as open FLCH, so the PM expected a window change
+    # to retarget it. The engaged label and managed flag must say which
+    # of the two vert-4 modes is actually flying.
+    airborne(mock)
+    mock.set_prop("/instrumentation/altimeter/indicated-altitude-ft", 3000.0)
+    mock.set_prop("/it-autoflight/input/alt", 5000)  # window above
+
+    r = await fg_pm.set_vertical_mode(mode="managed")
+    v = r["fcu"]["vertical"]
+    assert v["vert_engaged"] == 4
+    assert v["managed"] is True
+    assert v["vert_engaged_label"] == "CLB_DES"
+    assert r["fcu"]["fma"]["vert"] == "CLB"
+
+    r = await fg_pm.set_vertical_mode(mode="open")
+    v = r["fcu"]["vertical"]
+    assert v["vert_engaged"] == 4
+    assert v["managed"] is False
+    assert v["vert_engaged_label"] == "SPD_CLB"
+    assert r["fcu"]["fma"]["vert"] == "SPD CLB"
 
 
 async def test_set_vertical_mode_alt_cap_when_close(mock):
@@ -1857,6 +1886,7 @@ TESTS = [
     test_set_vertical_mode_open_climb,
     test_set_vertical_mode_managed_descent,
     test_set_vertical_mode_managed_climb,
+    test_vertical_label_splits_managed_from_open,
     test_set_vertical_mode_alt_cap_when_close,
     test_set_vertical_mode_refused_on_ground,
     test_set_vertical_mode_paused,

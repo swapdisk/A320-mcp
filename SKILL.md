@@ -1028,11 +1028,14 @@ INSERT); the orphans are route garbage after the new target. Fixing
 it needs Case 1's insertion index rebased (deleting the old branch
 shifts `currentToWptIndex`'s referent); deferred until observed live.
 
-**Status**: nasal-parse-clean (`/usr/bin/nasal flightplan.nas` →
-runtime error at line 7's `geo` means the whole file parsed). Awaiting
-sim restart (Bob's action — never start fgfs myself, §2) and live
-retest: (a) DIR TO to a new fix (regression), (b) DIR TO to a passed
-waypoint (branch cleanup: no orphan T-P/KUNV, route rejoined).
+**Status: complete and live-tested (2026-12-24).** Both scenarios passed
+their flight tests: (a) DIR TO to a new fix — T-P refreshed at INSERT,
+direct steering to the target, no turn-back; (b) DIR TO to a passed
+waypoint — the abandoned T-P/target/DISCONT branch erased, the original
+route rejoined from the target. Nasal-parse-clean throughout
+(`/usr/bin/nasal flightplan.nas` → runtime error at line 7's `geo`
+means the whole file parsed). The fix lives on the A320-family
+`scratch` branch; Bob pushes and opens the upstream PR.
 
 ---
 
@@ -2131,7 +2134,10 @@ Ordered by value and risk:
   asserts in the open/managed engagement tests). Also: the 2026-12-23
   §6.15 DIR TO section and changelog entry were lost when the
   uncommitted working tree was reset by the PR #3/#4 merge — both
-  re-applied today (lesson: commit doc changes before merging).
+  re-applied today (lesson: commit doc changes before merging). Both
+  DIR TO fixes live-tested successfully afterward (new-fix and
+  passed-waypoint scenarios) — DIR TO work complete; §6.15 status
+  updated to match.
 
 When you change a behavior, property path, precondition, or launch step, update
 this file and the README together.
